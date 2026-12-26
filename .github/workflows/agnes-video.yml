@@ -57,13 +57,17 @@ jobs:
             exit "$code"
           fi
 
-      - name: Verify Agnes service and key
+      - name: Configure and verify Agnes API key
         env:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
         run: |
+          # Agnes expects multipart form data for key configuration.
           curl --fail --silent --show-error -X POST http://127.0.0.1:8765/api/config \
-            -H "Content-Type: application/json" \
-            -d "$(python -c 'import json,os; print(json.dumps({"api_key":os.environ["AGNES_API_KEY"]}))')" >/dev/null
+            -F "api_key=$AGNES_API_KEY" >/dev/null
+
+          # Bind the configured key to its issuing Agnes domain before testing models.
+          curl --fail --silent --show-error -X POST http://127.0.0.1:8765/api/config/keys/detect >/dev/null
+
           python agnes-skill/skills/agnes-video/scripts/bootstrap.py verify --json
           curl --fail --silent --show-error http://127.0.0.1:8765/api/models >/dev/null
 
