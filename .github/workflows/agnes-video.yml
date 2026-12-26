@@ -40,12 +40,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Install Agnes service
+      - name: Probe Agnes installation
+        id: probe
+        run: |
+          set +e
+          python agnes-skill/skills/agnes-video/scripts/bootstrap.py probe --json
+          code=$?
+          set -e
+          echo "probe_exit_code=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            0|10|20) echo "Probe completed; continuing with idempotent bootstrap." ;;
+            30|40|50) echo "::error::Agnes probe reported an unsupported environment, outdated installation, or occupied port (exit $code)."; exit "$code" ;;
+            *) echo "::error::Unexpected Agnes probe failure (exit $code)."; exit "$code" ;;
+          esac
+
+      - name: Install or reuse Agnes service
         env:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
         run: |
           if [ -z "$AGNES_API_KEY" ]; then
-            echo "::error::Missing repository secret AGNES_API_KEY. Add a fresh Agnes API key in Settings → Secrets and variables → Actions."
+            echo "::error::Missing repository secret AGNES_API_KEY."
             exit 1
           fi
           set +e
@@ -61,15 +75,21 @@ jobs:
         env:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
         run: |
-          # Agnes expects multipart form data for key configuration.
           curl --fail --silent --show-error -X POST http://127.0.0.1:8765/api/config \
             -F "api_key=$AGNES_API_KEY" >/dev/null
-
-          # Bind the configured key to its issuing Agnes domain before testing models.
           curl --fail --silent --show-error -X POST http://127.0.0.1:8765/api/config/keys/detect >/dev/null
-
           python agnes-skill/skills/agnes-video/scripts/bootstrap.py verify --json
           curl --fail --silent --show-error http://127.0.0.1:8765/api/models >/dev/null
+
+      - name: Check upstream concurrency
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:8765/api/concurrency -o concurrency.json
+          python - <<'PY'
+          import json
+          with open("concurrency.json", encoding="utf-8") as f:
+              data = json.load(f)
+          print(json.dumps(data, indent=2))
+          PY
 
       - name: Generate clip
         id: generate
@@ -77,8 +97,16 @@ jobs:
           PROMPT: ${{ inputs.prompt }}
           DURATION: ${{ inputs.duration }}
         run: |
+          set +e
           python agnes-skill/skills/agnes-video/scripts/agnes_task.py create --type simple \
             --field "prompt=$PROMPT" --field mode=t2v --field "duration=$DURATION" --json > task.json
+          create_code=$?
+          set -e
+          if [ "$create_code" -ne 0 ]; then
+            echo "::error::Agnes task creation failed. Inspect the returned error; no task may have been created."
+            [ ! -f task.json ] || cat task.json
+            exit "$create_code"
+          fi
           TASK_ID="$(python -c 'import json; d=json.load(open("task.json")); print(d.get("task_id") or d.get("id") or d.get("task",{}).get("task_id",""))')"
           if [ -z "$TASK_ID" ]; then
             cat task.json
@@ -86,14 +114,44 @@ jobs:
             exit 1
           fi
           echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
+          set +e
           python agnes-skill/skills/agnes-video/scripts/agnes_task.py status "$TASK_ID" --wait --interval 10 --timeout 1800 --json
+          status_code=$?
+          set -e
+          if [ "$status_code" -ne 0 ]; then
+            echo "::error::Agnes task polling failed; collecting task diagnostics."
+            python agnes-skill/skills/agnes-video/scripts/diagnose_task.py "$TASK_ID" --json || true
+            exit "$status_code"
+          fi
           mkdir -p output
           python agnes-skill/skills/agnes-video/scripts/agnes_task.py download "$TASK_ID" -o output/agnes-clip.mp4
 
-      - name: Make a 15-second review copy
+      - name: Validate original MP4
+        run: |
+          test -s output/agnes-clip.mp4
+          ffprobe -v error -show_entries format=format_name,duration -show_entries stream=codec_type,codec_name,width,height -of json output/agnes-clip.mp4 | tee output/original-media.json
+          python - <<'PY'
+          import json
+          d=json.load(open("output/original-media.json", encoding="utf-8"))
+          duration=float(d["format"]["duration"])
+          video=[s for s in d.get("streams",[]) if s.get("codec_type")=="video"]
+          if not video or duration <= 0:
+              raise SystemExit("Original MP4 is missing a valid video stream or duration.")
+          print(f"Validated original MP4: {duration:.2f}s, {video[0].get('width')}x{video[0].get('height')}")
+          PY
+
+      - name: Make and validate 15-second review copy
         run: |
           ffmpeg -y -i output/agnes-clip.mp4 -vf "tpad=stop_mode=clone:stop_duration=3" -t 15 -c:v libx264 -pix_fmt yuv420p -c:a aac output/agnes-review-15s.mp4
-          ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 output/agnes-review-15s.mp4
+          test -s output/agnes-review-15s.mp4
+          duration="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 output/agnes-review-15s.mp4)"
+          python - "$duration" <<'PY'
+          import sys
+          d=float(sys.argv[1])
+          if abs(d-15.0) > 0.15:
+              raise SystemExit(f"Review copy duration is {d:.3f}s, expected 15s.")
+          print(f"Validated 15-second review copy: {d:.2f}s")
+          PY
 
       - name: Upload MP4 artifacts
         uses: actions/upload-artifact@v4
@@ -102,5 +160,6 @@ jobs:
           path: |
             output/agnes-clip.mp4
             output/agnes-review-15s.mp4
+            output/original-media.json
           if-no-files-found: error
           retention-days: 7
