@@ -48,16 +48,23 @@ jobs:
             echo "::error::Missing repository secret AGNES_API_KEY. Add a fresh Agnes API key in Settings → Secrets and variables → Actions."
             exit 1
           fi
+          set +e
           python agnes-skill/skills/agnes-video/scripts/bootstrap.py install --yes --json
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$code" -ne 10 ]; then
+            echo "::error::Agnes bootstrap failed with exit code $code."
+            exit "$code"
+          fi
 
       - name: Verify Agnes service and key
         env:
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
         run: |
-          python agnes-skill/skills/agnes-video/scripts/bootstrap.py verify --json
           curl --fail --silent --show-error -X POST http://127.0.0.1:8765/api/config \
             -H "Content-Type: application/json" \
             -d "$(python -c 'import json,os; print(json.dumps({"api_key":os.environ["AGNES_API_KEY"]}))')" >/dev/null
+          python agnes-skill/skills/agnes-video/scripts/bootstrap.py verify --json
           curl --fail --silent --show-error http://127.0.0.1:8765/api/models >/dev/null
 
       - name: Generate clip
